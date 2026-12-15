@@ -1,4 +1,5 @@
 mod adapter;
+mod cache;
 mod config;
 mod editor;
 mod error;
@@ -12,7 +13,7 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use error::Error;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -61,6 +62,10 @@ enum Commands {
         /// Disable syntax-highlighted markdown rendering of task output
         #[arg(long)]
         no_format: bool,
+
+        /// Ignore the task cache and run everything, refreshing stored results
+        #[arg(long, short = 'B')]
+        force: bool,
     },
 
     /// List all tasks in the Amakefile
@@ -98,8 +103,14 @@ fn run() -> Result<(), Error> {
             sandbox,
             no_sandbox,
             no_format,
+            force,
         } => {
-            let config = load_config(file)?;
+            let (config, config_path) = load_config(file)?;
+            let amakefile_dir = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             let mut vars = config.vars.clone();
             for (k, v) in parse_vars(&cli_vars)? {
                 vars.insert(k, v);
@@ -120,13 +131,15 @@ fn run() -> Result<(), Error> {
                     force_sandbox: sandbox,
                     no_sandbox,
                     no_format,
+                    force,
+                    amakefile_dir,
                     vars,
                 },
             )
         }
 
         Commands::List { file } => {
-            let config = load_config(file)?;
+            let (config, _) = load_config(file)?;
             list_tasks(&config);
             Ok(())
         }
@@ -141,12 +154,13 @@ fn run() -> Result<(), Error> {
     }
 }
 
-fn load_config(file: Option<PathBuf>) -> Result<Config, Error> {
+fn load_config(file: Option<PathBuf>) -> Result<(Config, PathBuf), Error> {
     let path = match file {
         Some(p) => p,
         None => config::find_amakefile()?,
     };
-    Config::load(&path)
+    let config = Config::load(&path)?;
+    Ok((config, path))
 }
 
 fn parse_vars(vars: &[String]) -> Result<BTreeMap<String, String>, Error> {

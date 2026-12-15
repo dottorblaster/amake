@@ -103,6 +103,33 @@ Now review the open PR for correctness.
 """
 ```
 
+## Task cache
+
+Tasks can opt in to caching so they are skipped when their inputs are unchanged since the last successful run. Caching is off by default: tasks without `cache = true` always run, like `.PHONY` targets, so deploys and migrations can't be skipped by accident.
+
+```toml
+[tasks.summarize]
+prompt = "Summarize {{vars.topic}}."
+files = ["src/main.rs"]
+inputs = ["docs/**/*.md"]
+cache = true
+```
+
+The cache key is a SHA-256 hash of:
+
+- the tool, `model`, `extra_args`, and `auto_approve`
+- the rendered prompt (so `--var` values and captured dependency output are included)
+- the contents of every file listed in `files`, in order (relative paths resolve against the task's `workdir`, or the directory you run `amake` from, the same way the tool receives them)
+- the contents of every regular file matched by each `inputs` glob pattern, with matches sorted
+
+Only successful runs are recorded — failures, timeouts, idle kills, and signalled runs never write a cache entry.
+
+A path in `files` that does not exist is an error when `cache = true`. Entries in `inputs` are glob patterns; a pattern that matches nothing is not an error and hashes as empty, so a literal path in `inputs` that doesn't exist also hashes as empty. Directories matched by an `inputs` glob are skipped.
+
+Cache state lives in `.amake/cache/` next to the Amakefile, one `<task>.toml` per task; add `.amake/` to your `.gitignore`. Pass `-B` / `--force` to ignore the cache and run every task, refreshing stored entries. With `--dry-run`, a task with a current cache entry is annotated `cached, would skip`.
+
+Setting `cache = true` asserts that the task is safe to skip when its inputs are unchanged. If a task has side effects not captured by `files` or `inputs`, leave `cache` off.
+
 ### Template variables
 
 Prompts support `{{...}}` placeholders from three sources:
@@ -227,6 +254,7 @@ amake run <TASKS>... [OPTIONS]
   -f, --file <PATH>      Explicit Amakefile path
   --sandbox              Force sandbox for all tasks
   --no-sandbox           Disable sandbox for all tasks
+  -B, --force            Ignore the task cache and run all tasks, refreshing stored results
 
 amake list               Show all tasks
 amake adapters           Show built-in adapter names

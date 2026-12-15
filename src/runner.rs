@@ -1,4 +1,5 @@
 use crate::adapter::AdapterRegistry;
+use crate::cache::{self, CacheEntry, CacheKey, TaskCache};
 use crate::config::{BackoffStrategy, Config, RetryConfig};
 use crate::error::Error;
 use crate::render::{self, Assets, StreamingRenderer};
@@ -7,6 +8,7 @@ use crate::template;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,7 +116,15 @@ pub struct RunOptions {
     pub force_sandbox: bool,
     pub no_sandbox: bool,
     pub no_format: bool,
+    pub force: bool,
+    pub amakefile_dir: PathBuf,
     pub vars: BTreeMap<String, String>,
+}
+
+struct CacheContext {
+    cache: TaskCache,
+    key: CacheKey,
+    hit: Option<CacheEntry>,
 }
 
 pub fn run(config: &Config, targets: &[String], opts: &RunOptions) -> Result<(), Error> {
@@ -165,6 +175,29 @@ pub fn run(config: &Config, targets: &[String], opts: &RunOptions) -> Result<(),
         rendered_task.prompt = rendered_prompt;
         rendered_task.model = config.effective_model(task);
 
+        let cache_ctx = if task.cache {
+            let task_cache = TaskCache::new(&opts.amakefile_dir);
+            let key = cache::compute_key(
+                task_name,
+                &rendered_task,
+                &tool,
+                rendered_task.model.as_deref(),
+                workdir.as_deref(),
+            )?;
+            let hit = if opts.force {
+                None
+            } else {
+                task_cache.lookup(task_name, key.as_str())
+            };
+            Some(CacheContext {
+                cache: task_cache,
+                key,
+                hit,
+            })
+        } else {
+            None
+        };
+
         let resolved = registry.resolve_or_generic(&tool);
         let adapter = resolved.adapter();
 
@@ -176,7 +209,18 @@ pub fn run(config: &Config, targets: &[String], opts: &RunOptions) -> Result<(),
 
         if opts.dry_run {
             let cmd = cmd_builder();
-            print_command(task_name, &cmd, timeout, retry.as_ref());
+            let cached_skip = cache_ctx.as_ref().is_some_and(|ctx| ctx.hit.is_some());
+            print_command(task_name, &cmd, timeout, retry.as_ref(), cached_skip);
+            continue;
+        }
+
+        if let Some(hit) = cache_ctx.as_ref().and_then(|ctx| ctx.hit.as_ref()) {
+            report::status_line(&format!(
+                "⏭ skipping task {task_name} — inputs unchanged since last successful run"
+            ));
+            if task.capture {
+                task_outputs.insert(task_name.clone(), hit.stdout.clone().unwrap_or_default());
+            }
             continue;
         }
 
@@ -196,6 +240,15 @@ pub fn run(config: &Config, targets: &[String], opts: &RunOptions) -> Result<(),
 
         match result {
             TaskResult::Success(output) => {
+                if let Some(ctx) = &cache_ctx
+                    && let Err(e) = ctx
+                        .cache
+                        .store(task_name, ctx.key.as_str(), output.as_deref())
+                {
+                    report::status_line(&format!(
+                        "warning: failed to write cache for task {task_name:?}: {e}"
+                    ));
+                }
                 if let Some(stdout) = output {
                     task_outputs.insert(task_name.clone(), stdout);
                 }
@@ -560,8 +613,12 @@ fn print_command(
     cmd: &std::process::Command,
     timeout: Option<Duration>,
     retry: Option<&RetryConfig>,
+    cached_skip: bool,
 ) {
     let mut annotations = Vec::new();
+    if cached_skip {
+        annotations.push("cached, would skip".to_string());
+    }
     if let Some(t) = timeout {
         annotations.push(format!("timeout {}s", t.as_secs()));
     }
