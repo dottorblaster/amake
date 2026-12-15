@@ -2,6 +2,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn amake() -> Command {
@@ -1357,4 +1358,340 @@ prompt = "Hello"
         .assert()
         .success()
         .stdout(predicate::str::contains("--model").not());
+}
+
+// ── Task cache ──
+
+fn create_fake_tool(
+    dir: &TempDir,
+    name: &str,
+    counter: &Path,
+    output: &str,
+    exit_code: i32,
+) -> PathBuf {
+    let script = dir.path().join(name);
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\necho '{}'\nexit {exit_code}\n",
+            counter.display(),
+            output
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn count_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+fn run_amake(amakefile: &Path, extra: &[&str], task: &str) -> assert_cmd::assert::Assert {
+    let mut cmd = amake();
+    cmd.arg("run");
+    cmd.args(extra);
+    cmd.current_dir(amakefile.parent().unwrap());
+    cmd.arg("-f").arg(amakefile);
+    cmd.arg(task);
+    cmd.assert()
+}
+
+#[test]
+fn cache_skips_unchanged_task() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "done-from-tool", 0);
+    fs::write(dir.path().join("input.txt"), "one").unwrap();
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+files = ["input.txt"]
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached")
+        .success()
+        .stdout(predicate::str::contains("done-from-tool"));
+    assert_eq!(count_lines(&counter), 1);
+
+    run_amake(&amakefile, &[], "cached")
+        .success()
+        .stderr(predicate::str::contains("skipping task"));
+    assert_eq!(count_lines(&counter), 1);
+}
+
+#[test]
+fn cache_reruns_when_file_content_changes() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    let input = dir.path().join("input.txt");
+    fs::write(&input, "one").unwrap();
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+files = ["input.txt"]
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached").success();
+    assert_eq!(count_lines(&counter), 1);
+
+    fs::write(&input, "two").unwrap();
+    run_amake(&amakefile, &[], "cached")
+        .success()
+        .stderr(predicate::str::contains("skipping task").not());
+    assert_eq!(count_lines(&counter), 2);
+}
+
+#[test]
+fn cache_reruns_when_var_changes_prompt() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "hello {{{{vars.who}}}}"
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &["--var", "who=alice"], "cached").success();
+    assert_eq!(count_lines(&counter), 1);
+
+    run_amake(&amakefile, &["--var", "who=bob"], "cached").success();
+    assert_eq!(count_lines(&counter), 2);
+
+    run_amake(&amakefile, &["--var", "who=bob"], "cached")
+        .success()
+        .stderr(predicate::str::contains("skipping task"));
+    assert_eq!(count_lines(&counter), 2);
+}
+
+#[test]
+fn failed_task_is_not_cached() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 1);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached").failure();
+    assert_eq!(count_lines(&counter), 1);
+
+    create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    run_amake(&amakefile, &[], "cached").success();
+    assert_eq!(count_lines(&counter), 2);
+}
+
+#[test]
+fn cached_capture_output_feeds_dependents() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "producer.sh", &counter, "stored-value", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[defaults]
+tool = "echo"
+
+[tasks.producer]
+tool = {tool:?}
+prompt = "produce"
+capture = true
+cache = true
+
+[tasks.consumer]
+prompt = "got: {{{{tasks.producer.stdout}}}}"
+depends = ["producer"]
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "consumer")
+        .success()
+        .stdout(predicate::str::contains("got: stored-value"));
+    assert_eq!(count_lines(&counter), 1);
+
+    run_amake(&amakefile, &[], "consumer")
+        .success()
+        .stdout(predicate::str::contains("got: stored-value"))
+        .stderr(predicate::str::contains("skipping task producer"));
+    assert_eq!(count_lines(&counter), 1);
+}
+
+#[test]
+fn task_without_cache_always_runs() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.uncached]
+tool = {tool:?}
+prompt = "do it"
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "uncached").success();
+    run_amake(&amakefile, &[], "uncached")
+        .success()
+        .stderr(predicate::str::contains("skipping task").not());
+    assert_eq!(count_lines(&counter), 2);
+}
+
+#[test]
+fn force_flag_reruns_and_refreshes_cache() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached").success();
+    assert_eq!(count_lines(&counter), 1);
+
+    run_amake(&amakefile, &["-B"], "cached").success();
+    assert_eq!(count_lines(&counter), 2);
+
+    run_amake(&amakefile, &[], "cached")
+        .success()
+        .stderr(predicate::str::contains("skipping task"));
+    assert_eq!(count_lines(&counter), 2);
+}
+
+#[test]
+fn cache_missing_files_entry_errors() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+files = ["missing.txt"]
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached")
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+    assert_eq!(count_lines(&counter), 0);
+}
+
+#[test]
+fn dry_run_annotates_cached_task() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+cache = true
+"#
+        ),
+    );
+    let amakefile = dir.path().join("Amakefile");
+
+    run_amake(&amakefile, &[], "cached").success();
+    run_amake(&amakefile, &["--dry-run"], "cached")
+        .success()
+        .stdout(predicate::str::contains("cached, would skip"));
+    assert_eq!(count_lines(&counter), 1);
+}
+
+#[test]
+fn cache_resolves_files_relative_to_cwd_not_amakefile() {
+    let dir = TempDir::new().unwrap();
+    let counter = dir.path().join("counter");
+    let tool = create_fake_tool(&dir, "fake-tool.sh", &counter, "ok", 0);
+    setup_amakefile(
+        &dir,
+        &format!(
+            r#"
+[tasks.cached]
+tool = {tool:?}
+prompt = "do it"
+files = ["input.txt"]
+cache = true
+"#
+        ),
+    );
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("input.txt"), "one").unwrap();
+
+    for _ in 0..2 {
+        amake()
+            .current_dir(&sub)
+            .args([
+                "run",
+                "-f",
+                dir.path().join("Amakefile").to_str().unwrap(),
+                "cached",
+            ])
+            .assert()
+            .success();
+    }
+    assert_eq!(count_lines(&counter), 1);
+    assert!(dir.path().join(".amake/cache/cached.toml").is_file());
 }

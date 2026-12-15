@@ -90,6 +90,8 @@ mod tests {
             capture: false,
             auto_approve: false,
             files: vec![],
+            inputs: vec![],
+            cache: false,
             workdir: None,
             sandbox: None,
             extra_args: vec![],

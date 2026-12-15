@@ -83,6 +83,9 @@ pub enum Error {
     #[error("invalid retry config for {task:?}: {reason}")]
     InvalidRetryConfig { task: String, reason: String },
 
+    #[error("task {task:?} has cache = true but input file {path} does not exist")]
+    CacheInputMissing { task: String, path: PathBuf },
+
     #[error("editor failed: {reason}")]
     EditorFailed { reason: String },
 

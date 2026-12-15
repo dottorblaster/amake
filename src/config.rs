@@ -68,6 +68,10 @@ struct RawTask {
     auto_approve: bool,
     #[serde(default)]
     files: Vec<PathBuf>,
+    #[serde(default)]
+    inputs: Vec<PathBuf>,
+    #[serde(default)]
+    cache: bool,
     workdir: Option<PathBuf>,
     sandbox: Option<SandboxOrBool>,
     #[serde(default)]
@@ -87,6 +91,8 @@ pub struct Task {
     pub capture: bool,
     pub auto_approve: bool,
     pub files: Vec<PathBuf>,
+    pub inputs: Vec<PathBuf>,
+    pub cache: bool,
     pub workdir: Option<PathBuf>,
     pub sandbox: Option<Option<SandboxConfig>>,
     pub extra_args: Vec<String>,
@@ -112,6 +118,8 @@ impl From<RawTask> for Task {
             capture: raw.capture,
             auto_approve: raw.auto_approve,
             files: raw.files,
+            inputs: raw.inputs,
+            cache: raw.cache,
             workdir: raw.workdir,
             sandbox,
             extra_args: raw.extra_args,
@@ -736,5 +744,34 @@ prompt = "x"
 "#;
         let cfg = Config::from_str(toml, Path::new("Amakefile")).unwrap();
         assert!(cfg.effective_model(&cfg.tasks["t"]).is_none());
+    }
+
+    #[test]
+    fn parses_cache_and_inputs() {
+        let toml = r#"
+[tasks.t]
+prompt = "x"
+cache = true
+inputs = ["docs/**/*.md", "README.md"]
+"#;
+        let cfg = Config::from_str(toml, Path::new("Amakefile")).unwrap();
+        let task = &cfg.tasks["t"];
+        assert!(task.cache);
+        assert_eq!(
+            task.inputs,
+            vec![PathBuf::from("docs/**/*.md"), PathBuf::from("README.md")]
+        );
+    }
+
+    #[test]
+    fn cache_and_inputs_default_off() {
+        let toml = r#"
+[tasks.t]
+prompt = "x"
+"#;
+        let cfg = Config::from_str(toml, Path::new("Amakefile")).unwrap();
+        let task = &cfg.tasks["t"];
+        assert!(!task.cache);
+        assert!(task.inputs.is_empty());
     }
 }
